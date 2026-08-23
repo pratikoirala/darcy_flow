@@ -1,0 +1,581 @@
+! ================================================================================
+! GENERATION 3  -  MOVING-SINTER-FRONT CAPILLARY WICKING            [POST DECK]
+! Run AFTER wicking_g3_solve.inp with the SAME run_id.
+! ================================================================================
+!
+! WHAT THIS DECK PRODUCES
+! -----------------------
+!   g3_<id>_front.csv        THE headline result. For every result set, every
+!                            line and 3 heights along the line:
+!                              pen_L / pen_R  wicking penetration [m] measured
+!                                             inward from each lateral face
+!                              S_avg, S_min   saturation across the strip
+!                              wetfrac        fraction of the strip above S_thr
+!                            -> wicking distance vs time, per line, and the
+!                               trailing-vs-leading asymmetry that Gen-1 and
+!                               Gen-2 structurally cannot produce.
+!   g3_<id>_ink.csv          ink saturation just outside the line block:
+!                            the depletion halo, vs time.
+!   g3_<id>_fldZ_<k>.csv     saturation on a regular grid over the line block
+!                            +/- margin, at snapshot k  (front detail)
+!   g3_<id>_fldW_<k>.csv     saturation on a regular grid over the whole ink
+!                            patch, at snapshot k       (depletion / big picture)
+!   g3_<id>_snaptimes.csv    snapshot index -> time
+!   g3_<id>_mon_L<n>.csv     S(t) at 25/50/75 % across line n, at 2 heights
+!   wickG3_<id>NNN.png       contour plots, auto-numbered in plot order
+!
+! DELIBERATE CHOICES
+! ------------------
+!   * CSV is written with *CFOPEN / *VWRITE, never /OUTPUT + PRPATH/PRVAR.
+!     PRPATH/PRVAR write paginated fixed-width reports with banners, and PRVAR
+!     silently drops arguments past the sixth.
+!   * Nodal values are read with *GET,par,NODE,n,TEMP and node numbers are found
+!     with the inline function NODE(x,y,z). *GET,...,NXTH is NOT a coordinate
+!     search - it returns the next-highest node NUMBER - which is why the
+!     Gen-1/Gen-2 monitor points were all the same node.
+!   * Plots use /SHOW,PNG (a graphics DEVICE redirect), never /IMAGE,SAVE
+!     (a screen grab, unreliable in batch).
+! ================================================================================
+
+FINISH
+/CLEAR, START
+
+! ################################################################################
+id_want = 1                ! MUST match the solve deck's run_id
+! ################################################################################
+run_id = id_want
+
+! /FILNAME MUST come before RESUME. RESUME does not set the jobname, and
+! /SHOW,PNG names its output files after the JOBNAME - without this every plot
+! lands as file000.png, file001.png ... and every run_id overwrites the same
+! files. (Same reason OptB_post_1mms_a90.inp sets /FILNAME first.)
+/FILNAME, wickG3_%run_id%
+
+RESUME, wickG3_%run_id%, db
+! SAVE stores scalar AND array parameters in the .db, so RESUME restores
+! everything the solve deck defined (n_lines, W_line, x_blk0, L_scan, t_line,
+! xlo_arr, ndiv_y, esz_y, ...). If that ever fails, uncomment:
+! PARRES, CHANGE, wickG3_%run_id%_params, txt
+
+! RESUME defaults to NOPAR = 0, which REPLACES all parameters - and that
+! includes DELETING id_want, which was set before the RESUME. The first version
+! of this guard therefore compared run_id against an undefined (= 0) id_want and
+! fired on every single run. id_want must be re-declared AFTER the RESUME for
+! the comparison to mean anything.
+id_want = 1                ! keep in sync with the value above
+*IF, run_id, NE, id_want, THEN
+    /COM, *** WARNING: .db was written with run_id = %run_id%, ***
+    /COM, *** but this deck was told %id_want%. Check the file. ***
+*ENDIF
+
+! ---- post-processing controls ----
+S_thr   = 0.5              ! saturation threshold defining the wicking front
+n_samp  = 41               ! sample points across each strip
+n_prb   = 3                ! heights along the line
+! dump_fl = 1 writes the saturation field grids. That is ~69 % of this deck's
+! total *GET calls (108k of 158k for the production case). Set it to 0 for a
+! fast first pass that still gives you the front table and the ink table.
+dump_fl = 1                ! 1 = write the field grids, 0 = skip (much faster)
+! nzx is set so the zoom grid pitch matches the strip element size. At 101 the
+! grid would be 2.1x COARSER than the mesh and would alias the sharp front the
+! whole model exists to resolve.  213 -> dzx ~ 5.7e-5 = esz_sx.
+nzx     = 213              ! zoom grid, x samples
+nzy     = 61               ! zoom grid, y samples
+nwx     = 121              ! wide grid, x samples
+nwy     = 61               ! wide grid, y samples
+z_marg  = 0.0015           ! [m] margin around the line block for the zoom grid
+
+/POST1
+FILE, wickG3_%run_id%, rth
+SET, FIRST
+*GET, n_sets, ACTIVE, 0, SET, NSET
+/COM, *** RESULT SETS ON .rth = %n_sets% ***
+*IF, n_sets, LE, 1, THEN
+    /COM, *** FATAL: n_sets = %n_sets%. Nothing to post-process. STOPPING. ***
+    ! /EOF is essential: without it the deck continues, *DIM,...,0 succeeds, the
+    ! set loops never execute, and the *VWRITEs happily dump uninitialised array
+    ! contents into the CSVs - silent garbage that looks like real data.
+    /EOF
+*ENDIF
+
+! ================================================================================
+! 1. SAMPLE-POINT NODE MAPS
+! Built ONCE. NODE(x,y,z) returns the nearest SELECTED node and never returns 0,
+! so the snap distance is checked explicitly rather than guarded with *IF,n,GT,0.
+! ================================================================================
+ALLSEL, ALL
+dxs = W_line/(n_samp-1.0)
+
+! Probe heights are SNAPPED ONTO THE MESH (multiples of esz_y) so the snap
+! diagnostic below is a real check rather than a guaranteed false alarm. With
+! raw fractions of L_scan the smoke case lands 1.0e-4 m off the nearest node
+! row - larger than the tolerance - and every smoke run would report hundreds
+! of "badly snapped" nodes for no reason.
+*DIM, prb_y, ARRAY, n_prb
+prb_y(1) = NINT(0.10*ndiv_y)*esz_y   ! trailing end - written FIRST, soaks longest
+prb_y(2) = NINT(0.50*ndiv_y)*esz_y   ! mid-length
+prb_y(3) = NINT(0.90*ndiv_y)*esz_y   ! leading end - written LAST
+
+*DIM, fnid, ARRAY, n_samp, n_prb, n_lines
+snap_tl = dxs
+n_bad = 0
+*DO, iL, 1, n_lines
+    xa = xlo_arr(iL)
+    *DO, ip, 1, n_prb
+        yp = prb_y(ip)
+        *DO, ix, 1, n_samp
+            xs = xa + (ix-1)*dxs
+            nn = NODE(xs, yp, 0.0)
+            fnid(ix,ip,iL) = nn
+            ddx = NX(nn) - xs
+            ddy = NY(nn) - yp
+            ddr = SQRT(ddx*ddx + ddy*ddy)
+            *IF, ddr, GT, snap_tl, THEN
+                n_bad = n_bad + 1
+            *ENDIF
+        *ENDDO
+    *ENDDO
+*ENDDO
+/COM, *** FRONT SAMPLE NODES: %n_bad% snapped further than %snap_tl% m ***
+
+! ---- ink-flank probe nodes: ~0.2 / 1.0 / 3.0 mm outside each block face -------
+! Distances are SNAPPED to whole multiples of the fine-band pitch esz_nr so each
+! probe lands exactly on a node row. Without this the 0.2 mm probe fell inside
+! the first ink element and NODE() silently returned the interface node, so the
+! L_02mm column reported the interface rather than the ink.
+! The 3.0 mm probe may fall in the coarse far field (beyond W_near); it is
+! snapped on the fine pitch anyway and NODE() takes the nearest node, which is
+! adequate that far from the front.
+*DIM, inid, ARRAY, 6
+ink_d1 = NINT(0.0002/esz_nr)*esz_nr
+ink_d2 = NINT(0.0010/esz_nr)*esz_nr
+ink_d3 = NINT(0.0030/esz_nr)*esz_nr
+/COM, *** ink probe distances actually used [m]: %ink_d1% %ink_d2% %ink_d3% ***
+inid(1) = NODE(x_blk0-ink_d1, y_mid, 0.0)
+inid(2) = NODE(x_blk0-ink_d2, y_mid, 0.0)
+inid(3) = NODE(x_blk0-ink_d3, y_mid, 0.0)
+inid(4) = NODE(x_blk1+ink_d1, y_mid, 0.0)
+inid(5) = NODE(x_blk1+ink_d2, y_mid, 0.0)
+inid(6) = NODE(x_blk1+ink_d3, y_mid, 0.0)
+
+! ================================================================================
+! 2. FRONT TABLE - loop every result set
+! ================================================================================
+n_row = n_sets*n_lines*n_prb
+*DIM, f_t,   ARRAY, n_row
+*DIM, f_ln,  ARRAY, n_row
+*DIM, f_y,   ARRAY, n_row
+*DIM, f_pL,  ARRAY, n_row
+*DIM, f_pR,  ARRAY, n_row
+*DIM, f_av,  ARRAY, n_row
+*DIM, f_mn,  ARRAY, n_row
+*DIM, f_wf,  ARRAY, n_row
+*DIM, sv,    ARRAY, n_samp
+
+! ink table
+*DIM, k_t,  ARRAY, n_sets
+*DIM, k_a1, ARRAY, n_sets
+*DIM, k_a2, ARRAY, n_sets
+*DIM, k_a3, ARRAY, n_sets
+*DIM, k_b1, ARRAY, n_sets
+*DIM, k_b2, ARRAY, n_sets
+*DIM, k_b3, ARRAY, n_sets
+
+krow = 0
+*DO, is, 1, n_sets
+
+    SET, , , , , , , is                    ! field 7 = NSET (data-set number)
+    *GET, t_s, ACTIVE, 0, SET, TIME
+
+    ! ---- ink depletion probes ----
+    k_t(is) = t_s
+    nn = inid(1)
+    *GET, vv, NODE, nn, TEMP
+    k_a1(is) = vv
+    nn = inid(2)
+    *GET, vv, NODE, nn, TEMP
+    k_a2(is) = vv
+    nn = inid(3)
+    *GET, vv, NODE, nn, TEMP
+    k_a3(is) = vv
+    nn = inid(4)
+    *GET, vv, NODE, nn, TEMP
+    k_b1(is) = vv
+    nn = inid(5)
+    *GET, vv, NODE, nn, TEMP
+    k_b2(is) = vv
+    nn = inid(6)
+    *GET, vv, NODE, nn, TEMP
+    k_b3(is) = vv
+
+    ! ---- front metrics per line, per height ----
+    *DO, iL, 1, n_lines
+        *DO, ip, 1, n_prb
+
+            ! gather the saturation profile across this strip
+            ssum = 0.0
+            smin = 1.0e9
+            nwet = 0
+            *DO, ix, 1, n_samp
+                nn = fnid(ix,ip,iL)
+                *GET, vv, NODE, nn, TEMP
+                sv(ix) = vv
+                ssum = ssum + vv
+                smin = 0.5*((smin + vv) - ABS(smin - vv))     ! min(smin,vv)
+                *IF, vv, GE, S_thr, THEN
+                    nwet = nwet + 1
+                *ENDIF
+            *ENDDO
+
+            ! penetration from the LEFT face: first sample below threshold.
+            ! *EXIT rather than a done-flag: the flag version still runs all 41
+            ! iterations, wasting ~390,000 interpreted statements over a
+            ! production run.
+            penL = W_line
+            *DO, ix, 1, n_samp
+                *IF, sv(ix), LT, S_thr, THEN
+                    penL = (ix-1)*dxs
+                    *EXIT
+                *ENDIF
+            *ENDDO
+
+            ! penetration from the RIGHT face: first sample below threshold,
+            ! scanning inward
+            penR = W_line
+            *DO, jx, 1, n_samp
+                ix = n_samp + 1 - jx
+                *IF, sv(ix), LT, S_thr, THEN
+                    penR = (n_samp-ix)*dxs
+                    *EXIT
+                *ENDIF
+            *ENDDO
+
+            krow = krow + 1
+            f_t(krow)  = t_s
+            f_ln(krow) = iL
+            f_y(krow)  = prb_y(ip)
+            f_pL(krow) = penL
+            f_pR(krow) = penR
+            f_av(krow) = ssum/n_samp
+            f_mn(krow) = smin
+            f_wf(krow) = nwet/(n_samp*1.0)
+
+        *ENDDO
+    *ENDDO
+*ENDDO
+/COM, *** FRONT TABLE: %krow% rows built (expected %n_row%) ***
+
+! ---- write the front table ----
+a1 = 'time_s'
+a2 = 'line'
+a3 = 'y_m'
+a4 = 'penL_m'
+a5 = 'penR_m'
+a6 = 'S_avg'
+a7 = 'S_min'
+a8 = 'wetfrac'
+*CFOPEN, g3_%run_id%_front, csv
+*VWRITE, a1, a2, a3, a4, a5, a6, a7, a8
+(A8,',',A8,',',A8,',',A8,',',A8,',',A8,',',A8,',',A8)
+*VWRITE, f_t(1), f_ln(1), f_y(1), f_pL(1), f_pR(1), f_av(1), f_mn(1), f_wf(1)
+(F12.4,',',F6.0,',',E14.6,',',E14.6,',',E14.6,',',F10.6,',',F10.6,',',F10.6)
+*CFCLOS
+/COM, *** g3_%run_id%_front.csv written : %krow% rows ***
+
+! ---- write the ink depletion table ----
+b1 = 'time_s'
+b2 = 'L_02mm'
+b3 = 'L_10mm'
+b4 = 'L_30mm'
+b5 = 'R_02mm'
+b6 = 'R_10mm'
+b7 = 'R_30mm'
+*CFOPEN, g3_%run_id%_ink, csv
+*VWRITE, b1, b2, b3, b4, b5, b6, b7
+(A8,',',A8,',',A8,',',A8,',',A8,',',A8,',',A8)
+*VWRITE, k_t(1), k_a1(1), k_a2(1), k_a3(1), k_b1(1), k_b2(1), k_b3(1)
+(F12.4,',',F10.6,',',F10.6,',',F10.6,',',F10.6,',',F10.6,',',F10.6)
+*CFCLOS
+/COM, *** g3_%run_id%_ink.csv written : %n_sets% rows ***
+
+! ================================================================================
+! 3. SATURATION FIELD GRIDS AT SNAPSHOT TIMES
+! Regular grids, so the CSVs drop straight into a pcolormesh / contourf.
+! ================================================================================
+*IF, dump_fl, EQ, 1, THEN
+
+    ! snapshot times: after each line is written, then through the observation
+    n_snap = n_lines + 4
+    *DIM, sn_t, ARRAY, n_snap
+    *DO, iL, 1, n_lines
+        sn_t(iL) = iL*t_line + (iL-1)*dwell_time
+    *ENDDO
+    sn_t(n_lines+1) = t_scan + 0.25*t_obs
+    sn_t(n_lines+2) = t_scan + 0.50*t_obs
+    sn_t(n_lines+3) = t_scan + 0.75*t_obs
+    sn_t(n_lines+4) = t_scan + t_obs
+
+    s1 = 'snap'
+    s2 = 'time_s'
+    *DIM, sn_i, ARRAY, n_snap
+    *DO, ks, 1, n_snap
+        sn_i(ks) = ks
+    *ENDDO
+*CFOPEN, g3_%run_id%_snaptimes, csv
+*VWRITE, s1, s2
+(A8,',',A8)
+*VWRITE, sn_i(1), sn_t(1)
+(F6.0,',',F12.4)
+*CFCLOS
+
+    ! ---- zoom grid node map: line block +/- z_marg ----
+    zx0 = x_blk0 - z_marg
+    zx1 = x_blk1 + z_marg
+    dzx = (zx1-zx0)/(nzx-1.0)
+    dzy = L_scan/(nzy-1.0)
+    nz  = nzx*nzy
+    *DIM, zX, ARRAY, nz
+    *DIM, zY, ARRAY, nz
+    *DIM, zS, ARRAY, nz
+    *DIM, zN, ARRAY, nz
+    ir = 0
+    *DO, jy, 1, nzy
+        yg = (jy-1)*dzy
+        *DO, jx, 1, nzx
+            xg = zx0 + (jx-1)*dzx
+            ir = ir + 1
+            zX(ir) = xg
+            zY(ir) = yg
+            zN(ir) = NODE(xg, yg, 0.0)
+        *ENDDO
+    *ENDDO
+
+    ! ---- wide grid node map: whole ink patch ----
+    dwx = W_dom/(nwx-1.0)
+    dwy = L_scan/(nwy-1.0)
+    nw  = nwx*nwy
+    *DIM, wX, ARRAY, nw
+    *DIM, wY, ARRAY, nw
+    *DIM, wS, ARRAY, nw
+    *DIM, wN, ARRAY, nw
+    ir = 0
+    *DO, jy, 1, nwy
+        yg = (jy-1)*dwy
+        *DO, jx, 1, nwx
+            xg = (jx-1)*dwx
+            ir = ir + 1
+            wX(ir) = xg
+            wY(ir) = yg
+            wN(ir) = NODE(xg, yg, 0.0)
+        *ENDDO
+    *ENDDO
+
+    c1 = 'x_m'
+    c2 = 'y_m'
+    c3 = 'S'
+
+    *DO, ks, 1, n_snap
+        tt = sn_t(ks)
+        SET, NEAR, , , , tt
+
+        *DO, ir, 1, nz
+            nn = zN(ir)
+            *GET, vv, NODE, nn, TEMP
+            zS(ir) = vv
+        *ENDDO
+*CFOPEN, g3_%run_id%_fldZ_%ks%, csv
+*VWRITE, c1, c2, c3
+(A8,',',A8,',',A8)
+*VWRITE, zX(1), zY(1), zS(1)
+(E14.6,',',E14.6,',',F10.6)
+*CFCLOS
+
+        *DO, ir, 1, nw
+            nn = wN(ir)
+            *GET, vv, NODE, nn, TEMP
+            wS(ir) = vv
+        *ENDDO
+*CFOPEN, g3_%run_id%_fldW_%ks%, csv
+*VWRITE, c1, c2, c3
+(A8,',',A8,',',A8)
+*VWRITE, wX(1), wY(1), wS(1)
+(E14.6,',',E14.6,',',F10.6)
+*CFCLOS
+
+        /COM, *** snapshot %ks% at t = %tt% s written ***
+    *ENDDO
+
+*ENDIF
+FINISH
+
+! ================================================================================
+! 4. POST26 TIME HISTORIES
+! 3 points across each strip (25/50/75 % of the width) at 2 heights
+! (10 % and 90 % of the length) -> 6 channels per line.
+! Written with *CFOPEN/*VWRITE, so there is no 6-variable PRVAR limit.
+! ================================================================================
+/POST26
+FILE, wickG3_%run_id%, rth
+NUMVAR, 200
+
+n_ch = 6*n_lines
+*DIM, ch_nd, ARRAY, n_ch
+y_lo = 0.10*L_scan
+y_hi = 0.90*L_scan
+FINISH
+
+/POST1
+FILE, wickG3_%run_id%, rth
+SET, FIRST
+ALLSEL, ALL
+*DO, iL, 1, n_lines
+    xa = xlo_arr(iL)
+    *DO, jj, 1, 3
+        xm = xa + (jj*0.25)*W_line
+        ic1 = 6*(iL-1) + jj
+        ic2 = 6*(iL-1) + 3 + jj
+        ch_nd(ic1) = NODE(xm, y_lo, 0.0)
+        ch_nd(ic2) = NODE(xm, y_hi, 0.0)
+    *ENDDO
+*ENDDO
+FINISH
+
+/POST26
+FILE, wickG3_%run_id%, rth
+*DO, iL, 1, n_lines
+    *DO, jj, 1, 6
+        ic = 6*(iL-1) + jj
+        iv = ic + 1
+        nn = ch_nd(ic)
+        NSOL, iv, nn, TEMP
+    *ENDDO
+*ENDDO
+
+*DIM, tv, ARRAY, n_sets
+VGET, tv(1), 1
+*DIM, q1, ARRAY, n_sets
+*DIM, q2, ARRAY, n_sets
+*DIM, q3, ARRAY, n_sets
+*DIM, q4, ARRAY, n_sets
+*DIM, q5, ARRAY, n_sets
+*DIM, q6, ARRAY, n_sets
+
+d1 = 'time_s'
+d2 = 'lo_25'
+d3 = 'lo_50'
+d4 = 'lo_75'
+d5 = 'hi_25'
+d6 = 'hi_50'
+d7 = 'hi_75'
+
+*DO, iL, 1, n_lines
+    iv = 6*(iL-1) + 2
+    VGET, q1(1), iv
+    VGET, q2(1), iv+1
+    VGET, q3(1), iv+2
+    VGET, q4(1), iv+3
+    VGET, q5(1), iv+4
+    VGET, q6(1), iv+5
+*CFOPEN, g3_%run_id%_mon_L%iL%, csv
+*VWRITE, d1, d2, d3, d4, d5, d6, d7
+(A8,',',A8,',',A8,',',A8,',',A8,',',A8,',',A8)
+*VWRITE, tv(1), q1(1), q2(1), q3(1), q4(1), q5(1), q6(1)
+(F12.4,',',F10.6,',',F10.6,',',F10.6,',',F10.6,',',F10.6,',',F10.6)
+*CFCLOS
+    /COM, *** g3_%run_id%_mon_L%iL%.csv written ***
+*ENDDO
+FINISH
+
+! ================================================================================
+! 5. PNG CONTOURS
+! /SHOW,PNG redirects the graphics DEVICE to file, so every plot writes its own
+! file with no dependence on a screen. Files land as wickG3_<id>000.png, 001, ...
+! numbered strictly in plot order:
+!       000 .. (n_lines-1) : saturation just after each line is written
+!       n_lines            : mid-scan of line 1 (the moving front, mid-flight)
+!       n_lines+1          : end of the last line
+!       n_lines+2          : end of the observation phase
+! ================================================================================
+/POST1
+FILE, wickG3_%run_id%, rth
+ALLSEL, ALL
+/GRAPHICS, FULL
+/GFILE, 1000
+/SHOW, PNG
+PNGR, COMP, 1
+PNGR, ORIENT, HORIZ
+PNGR, COLOR, 2
+PNGR, TMOD, 1
+! /CONTOUR AFTER the device switch: NCONT is capped at 9 on non-C-class
+! devices and only the PNG/WIN32C class accepts more, so issuing it before
+! /SHOW,PNG risks the 15 contours being clamped or lost.
+! Fixed 0..1 range so every frame uses the same colour scale.
+/CONTOUR, 1, 15, 0, , 1
+
+*DO, iL, 1, n_lines
+    tt = iL*t_line + (iL-1)*dwell_time
+    SET, NEAR, , , , tt
+    /TITLE, Saturation just after line %iL% written
+    PLNSOL, TEMP, , 0
+*ENDDO
+
+tt = (t_line/2.0)
+SET, NEAR, , , , tt
+/TITLE, Line 1 mid-scan - moving sinter front in flight
+PLNSOL, TEMP, , 0
+
+SET, NEAR, , , , t_scan
+/TITLE, Saturation at end of last line
+PLNSOL, TEMP, , 0
+
+SET, LAST
+/TITLE, Saturation at end of observation
+PLNSOL, TEMP, , 0
+
+FINISH
+/SHOW, CLOSE
+
+/COM, ================================================================
+/COM, GEN-3 POST-PROCESSING COMPLETE
+/COM, ----------------------------------------------------------------
+/COM, WHAT TO LOOK AT, IN ORDER
+/COM,  1. g3_%run_id%_front.csv - filter line = 1 and compare penL for
+/COM,     y = 10 percent of the length against y = 90 percent at the SAME
+/COM,     time. The trailing end must have wicked FURTHER, because it was
+/COM,     written %t_line% s earlier. That asymmetry is the whole point of
+/COM,     this model and Gen-1/Gen-2 cannot produce it.
+/COM,  2. Is the front SHARP? S_avg well below 1 while wetfrac is small
+/COM,     means a narrow wet rim and a dry core - a sharp front. If S_avg
+/COM,     tracks wetfrac closely the profile is smeared: rerun the solve
+/COM,     with mesh_lvl = 3.
+/COM,  3. g3_%run_id%_ink.csv - the 0.2 mm columns must drop below 1.0.
+/COM,     If they stay at 1.0 the ink is acting as an infinite reservoir;
+/COM,     lower INK_RATIO in the solve deck.
+/COM,  4. Compare lines 1 and %n_lines%: line 1 has had the whole run to
+/COM,     soak and is fed on one side by ink and on the other by a strip
+/COM,     that was still wet ink when line 1 was written. The last line is
+/COM,     fed by ink on one side and an already-drained strip on the other.
+/COM,  5. Re-run the solve with dry_mode = 2 to confirm the Dirichlet dry
+/COM,     condition is not driving the result.
+/COM, ----------------------------------------------------------------
+/COM, ----------------------------------------------------------------
+/COM, IF THIS DECK IS SLOW: it makes ~158,000 *GET calls for the
+/COM, production case. Cheapest speedups, in order:
+/COM,   1. dump_fl = 0  removes 108,000 of them (the field grids).
+/COM,   2. The *EXIT front scans above are already in.
+/COM,   3. Real fix: replace the per-node *GET with ONE *VGET per set:
+/COM,        *DIM, tall, ARRAY, nnd_tot
+/COM,        *VGET, tall(1), NODE, 1, TEMP     (right after each SET)
+/COM,        then  vv = tall(nn)  instead of *GET,vv,NODE,nn,TEMP
+/COM,      This is safe here only because the solve deck issues
+/COM,      NUMCMP,NODE, so node numbers are contiguous from 1. Verify
+/COM,      on one set against the *GET values before trusting it.
+/COM, ----------------------------------------------------------------
+/COM, NEXT: python postproc_moving_front.py --id %run_id%
+/COM, ================================================================
+FINISH
+
+! Required. This deck sets /FILNAME, so the implicit /EXIT,MODEL at batch EOF
+! would re-write wickG3_<id>.db from POST-PROCESSING state and destroy the
+! solve deck's database. NOSAVE prevents that.
+/EXIT,NOSAV

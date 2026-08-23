@@ -1,0 +1,703 @@
+! ================================================================================
+! GENERATION 3  -  MOVING-SINTER-FRONT CAPILLARY WICKING          [SOLVE DECK]
+! Capillary imbibition into a laser-sintered silver line WHILE the laser is
+! still scanning.  2D top-down (x-y), n_lines lines, isothermal.
+! ================================================================================
+!
+! WHY THIS DECK EXISTS
+! --------------------
+! Gen-1 (wicking_diffusion_porosity035_pore2um.inp) and Gen-2
+! (wicking_darcy_sharp_por35_pore2um.inp) both create the ENTIRE 18 mm sintered
+! strip instantaneously and only then let it wick.  In the real process the
+! 2.3 x 1.3 mm beam dwells 1 s at each 1 mm station, so one line takes 18 s to
+! write - the SAME order as the capillary fill time of the strip half-width
+! (~80 s for d = 2 um).  Sintering and wicking are therefore CONCURRENT: by the
+! time the leading end of a line is born, the trailing end has been soaking for
+! 18 s.  Gen-1/Gen-2 cannot represent that at all.
+!
+! WHAT IS NEW vs GEN-2
+! --------------------
+!  1. MOVING SOURCE. The 2.3 x 1.3 mm rectangular footprint advances at
+!     scan_speed in step_dy increments, exactly as in OptB_tenlayer_1mms_a90.inp.
+!     Elements are converted from wet ink to sintered network station by station
+!     with MPCHG (which, unlike EMODIF, IS legal in the SOLUTION processor).
+!  2. NO EKILL, NO RESTART. Gen-2 used EKILL/EALIVE + ANTYPE,TRANS,REST +
+!     EMODIF; EMODIF is a PREP7-only command and was issued in /SOLU there.
+!     Here the whole transient is ONE /SOLU session with a sequence of
+!     TIME/SOLVE load steps and nothing is ever dead - no dead-element
+!     artefacts, no restart-file dependency.
+!  3. CORRECT INITIAL STATE. Everything starts as wet ink at S = 1. Gen-2 began
+!     with the strips artificially dry, which pre-supposed the answer.
+!     HERE THE DRY REGION IS CREATED BY THE LASER.
+!  4. BROOKS-COREY WITH A TRUE RESIDUAL. Gen-2 used D = D0*S^m, so liquid
+!     stayed mobile below S_res. Here D = D0*Se^m with
+!     Se = (S-S_res)/(1-S_res), so liquid is genuinely IMMOBILE at and below
+!     S_res. That is what makes the front sharp rather than merely steep.
+!  5. n_lines LINES with the real inter-line dwell, matching the thermal deck
+!     geometry (line_x_start = glass_Lx/2 - n_lines*laser_Wx/2).
+!  6. DEPLETABLE INK: mat 1 also has saturation-dependent mobility, so the ink
+!     film cannot be drained through unphysical states.
+!  7. Front-position-vs-time is EXTRACTED, not eyeballed (see the post deck).
+!
+! GOVERNING EQUATION (unchanged, and it is the correct one)
+! --------------------------------------------------------
+!   d(eps*S)/dt = div[ D(S) grad(S) ]                   (Richards / Darcy form)
+!   Pc(S) = Pc0 * Se^(-1/lambda)         Pc0 = 4*gamma*cos(theta)/d
+!   Kr(S) = Se^((2+3*lambda)/lambda)
+!   =>  D(S) = D0 * Se^(2 + 1/lambda),   D0 = K*Pc0/(mu*eps*lambda)
+!   K = d^2*eps^3 / (180*(1-eps)^2)                     (Kozeny-Carman)
+! PLANE55 with DENS = C = 1  =>  conductivity KXX is numerically D.
+! TEMP IS THE SATURATION S THROUGHOUT THIS DECK.
+!
+! DOMAIN (top view, local ink-patch coordinates, metres)
+! -----------------------------------------------------
+!     y=L_scan  ______________________________________
+!               | ink  |L1 |L2 |L3 |L4 |     ink      |
+!               |      |   |   |   |   |              |    beam scans +y
+!     y=0       |______|___|___|___|___|______________|
+!              x=0                                  x=30mm
+!   Zero-flux on all four outer edges (closed ink patch on dry glass).
+!
+! DELIBERATE DEVIATIONS FROM GEN-1/GEN-2 CODING PRACTICE
+! ------------------------------------------------------
+!   * MAX()/MIN() are NOT APDL scalar functions. Gen-2 used MAX() in its
+!     MPDATA loop; here max(a,b) is hand-rolled as 0.5*(a+b+ABS(a-b)), the
+!     same idiom OptB_tenlayer_1mms_a90.inp uses.
+!   * *GET,par,NODE,0,NXTH,,x,y is NOT a coordinate search - NXTH returns the
+!     next-highest NODE NUMBER, so Gen-1/Gen-2 monitor nodes were all the same
+!     node. The post deck uses the inline function NODE(x,y,z) instead.
+!   * No plotting and no CSV writing in this deck. /IMAGE,SAVE is a screen grab
+!     and is unreliable in batch (documented in OptB_post_1mms_a90.inp), and
+!     /OUTPUT+PRPATH does not produce real CSV. All output lives in
+!     wicking_g3_post.inp, which RESUMEs the .db - so a post-processing mistake
+!     never costs a re-solve.
+!
+! HOW TO RUN
+! ----------
+!   1. FIRST RUN: leave smoke = 1. One line, 6 stations, coarse mesh, minutes.
+!      Confirm it completes and check g3_run.out for errors.
+!   2. Then set smoke = 0 for the production run.
+!   3. Then run wicking_g3_post.inp with the SAME run_id.
+!
+!      ansys<ver> -b -i wicking_g3_solve.inp -o g3_run.out
+!      ansys<ver> -b -i wicking_g3_post.inp  -o g3_post.out
+! ================================================================================
+
+FINISH
+/CLEAR, START
+
+! ################################################################################
+! RUN TAG - change for every case. Names the jobname, .db and .rth.
+! wicking_g3_post.inp MUST use the same value.
+run_id = 1
+! ################################################################################
+/FILNAME, wickG3_%run_id%
+/TITLE, G3 Moving-Front Capillary Wicking
+
+! ================================================================================
+! 1. RUN CONTROL
+! ================================================================================
+smoke      = 1        ! 1 = fast validation run (1 line, coarse), 0 = production
+mesh_lvl   = 2        ! 1 coarse / 2 standard / 3 fine (convergence check)
+
+! dry_mode: how the laser removes the carrier from the footprint
+!   1 = DIRICHLET. The footprint is held at S = S_dry for the station dwell and
+!       released when the beam moves on. Robust, and the default.
+!   2 = EVAPORATION SINK. A negative HGEN body load on the freshly sintered
+!       sliver removes exactly (S_ink0 - S_dry) of saturation over one dwell.
+!       No Dirichlet anywhere, so no imposed-value artefact at shared nodes.
+!       Use it to confirm mode 1 is not driving the answer.
+dry_mode   = 1
+
+! ================================================================================
+! 2. PROCESS PARAMETERS  (identical to OptB_tenlayer_1mms_a90.inp)
+! ================================================================================
+n_lines    = 4          ! number of sintered lines
+laser_Wx   = 0.0023     ! [m] beam width  across the line (x)
+laser_Wy   = 0.0013     ! [m] beam length along the scan  (y)
+scan_speed = 0.001      ! [m/s] 1 mm/s
+step_dy    = 0.001      ! [m] beam advance per station
+n_scan     = 18         ! stations per line -> line length 18 mm
+dwell_time = 20.0       ! [s] pause between consecutive lines
+t_obs      = 120.0      ! [s] observation after the last line
+n_obs      = 24         ! output intervals during the observation phase
+
+! ================================================================================
+! 3. POROUS / FLUID PARAMETERS
+! ================================================================================
+porosity   = 0.35       ! eps, sintered-network porosity
+pore_d     = 2.0e-6     ! [m] characteristic pore diameter
+gamma      = 0.035      ! [N/m] carrier surface tension
+theta_deg  = 30.0       ! [deg] contact angle on pore walls
+mu         = 0.012      ! [Pa.s] carrier viscosity
+lambda_bc  = 2.0        ! Brooks-Corey exponent (controls front sharpness)
+S_res      = 0.05       ! residual / irreducible saturation
+S_dry      = 0.05       ! saturation left behind by the laser (must be >= S_res)
+S_ink0     = 1.0        ! initial saturation of the wet ink film
+INK_RATIO  = 10.0       ! D_ink0 / D0 : ink-film mobility contrast
+m_ink      = 1.0        ! ink mobility exponent (use 3.0 for thin-film scaling)
+D_floor    = 1.0e-13    ! [m2/s] numerical floor on D (regularisation)
+
+! ================================================================================
+! 4. GEOMETRY
+! ================================================================================
+W_line     = 0.0023     ! [m] strip width = beam width (one pass per line)
+W_dom      = 0.030      ! [m] ink-patch width (thermal deck ink_x1 - ink_x0)
+! Width of the FINE ink band immediately either side of the line block. The
+! first version of this deck meshed each 13.85 mm ink flank with one uniform
+! division count, giving a 6:1 element size jump right at the interface that
+! feeds the wicking front - and putting the 0.2 mm depletion probe inside the
+! first ink element, so it silently reported the interface node instead. The
+! near band is pitched to match the strip so the supply gradient and the
+! depletion halo are both resolved.
+W_near     = 0.002      ! [m] fine ink band adjacent to the block
+
+! ================================================================================
+! 5. TIME STEPPING
+! ================================================================================
+dt_init    = 0.05
+dt_min     = 1.0e-4
+dt_max     = 0.25
+
+! ================================================================================
+! 6. SMOKE-TEST OVERRIDES
+! ================================================================================
+*IF, smoke, EQ, 1, THEN
+    n_lines  = 1
+    n_scan   = 6
+    mesh_lvl = 1
+    t_obs    = 20.0
+    n_obs    = 4
+    /COM, *** SMOKE TEST ACTIVE: 1 line, 6 stations, coarse mesh. ***
+    /COM, *** Set smoke = 0 for the production run.               ***
+*ENDIF
+
+! ================================================================================
+! 7. DERIVED QUANTITIES
+! ================================================================================
+pi_val   = ACOS(-1.0)
+cos_t    = COS((theta_deg*pi_val)/180.0)
+one_eps  = 1.0 - porosity
+
+K_perm   = ((pore_d*pore_d)*(porosity*porosity*porosity))/(180.0*one_eps*one_eps)
+Pc0      = (4.0*gamma*cos_t)/pore_d
+sm_exp   = 2.0 + (1.0/lambda_bc)
+D0       = (K_perm*Pc0)/(mu*porosity*lambda_bc)
+D_ink0   = D0*INK_RATIO
+D_lin    = (K_perm*Pc0)/(mu*porosity)      ! Gen-1 constant D, reference only
+
+dt_scan  = step_dy/scan_speed
+half_Wy  = laser_Wy/2.0
+y_start  = step_dy/2.0
+L_scan   = n_scan*step_dy
+
+x_ctr    = W_dom/2.0
+x_blk0   = x_ctr - (n_lines*W_line)/2.0
+x_blk1   = x_blk0 + n_lines*W_line
+W_ink    = x_blk0
+y_mid    = L_scan/2.0
+
+t_line   = n_scan*dt_scan
+t_scan   = n_lines*t_line + (n_lines-1)*dwell_time
+t_end    = t_scan + t_obs
+dt_obs   = t_obs/n_obs
+
+! evaporation-sink strength for dry_mode = 2.
+! With DENS = C = 1 the energy equation reads dS/dt = div(D grad S) + q, so
+! HGEN has units of 1/s and q_evap*dt_scan removes (S_ink0 - S_dry).
+! NOTE: this calibration ignores resupply DURING the dwell. Lateral resupply is
+! negligible over 1 s ((W_line/2)^2/D0 ~ 81 s), but longitudinal resupply from
+! the still-wet ink directly ahead of the beam has timescale
+! laser_Wy^2/D_ink0 ~ 10 s, so roughly 10 % flows straight back in and the
+! fresh band settles above S_dry. Raise evap_gain until the trailing probe in
+! g3_<id>_front.csv reads about S_dry, so dry_mode 2 is a like-for-like control
+! on dry_mode 1 rather than a systematically wetter case.
+evap_gain = 1.0
+q_evap   = -evap_gain*(S_ink0 - S_dry)/dt_scan
+
+! Characteristic capillary fill time of the strip half-width
+t_fill   = ((W_line/2.0)*(W_line/2.0))/D0
+
+! ---- mesh divisions per level (mapped mesh over one row of rectangles) --------
+! Nested *IF rather than *ELSEIF: the *ELSEIF signature is
+! *ELSEIF,VAL1,Oper1,VAL2,Conj,... - field 4 is Conj (AND/OR/XOR), NOT Base,
+! so "*ELSEIF,mesh_lvl,EQ,3,THEN" pushes THEN into the conjunction slot. If the
+! line is rejected, execution falls THROUGH the level-1 branch into level 3 and
+! silently turns the smoke test into a fine-mesh run with no error message.
+*IF, mesh_lvl, EQ, 1, THEN
+    ndiv_sx = 20
+    ndiv_ik = 20
+    dy_targ = 0.00025
+*ELSE
+    *IF, mesh_lvl, EQ, 3, THEN
+        ndiv_sx = 60
+        ndiv_ik = 60
+        dy_targ = 0.00009
+    *ELSE
+        ndiv_sx = 40
+        ndiv_ik = 40
+        dy_targ = 0.000125
+    *ENDIF
+*ENDIF
+ndiv_y   = NINT(L_scan/dy_targ)
+esz_sx   = W_line/ndiv_sx
+esz_y    = L_scan/ndiv_y
+
+! Ink flank = coarse far field + fine near band. ndiv_nr is chosen so the near
+! band is pitched at the strip element size, so there is no size jump across
+! the interface that feeds the front.
+ndiv_nr  = NINT(W_near/esz_sx)
+x_far0   = x_blk0 - W_near          ! outer edge of the left  fine band
+x_far1   = x_blk1 + W_near          ! outer edge of the right fine band
+W_far    = x_far0                   ! width of each coarse far field
+esz_nr   = W_near/ndiv_nr
+esz_fr   = W_far/ndiv_ik
+
+n_elem   = (2*ndiv_ik + 2*ndiv_nr + n_lines*ndiv_sx)*ndiv_y
+tol      = esz_sx/100.0
+
+*IF, x_far0, LE, 0.0, THEN
+    /COM, *** FATAL: W_near = %W_near% m is too wide for this line count. ***
+    /COM, *** The fine band would run past x = 0. Reduce W_near.          ***
+*ENDIF
+
+/COM, ================================================================
+/COM, GEN-3 MOVING-FRONT WICKING - PARAMETERS
+/COM, ----------------------------------------------------------------
+/COM, PROCESS
+/COM,   lines / stations per line = %n_lines% / %n_scan%
+/COM,   beam footprint  = %laser_Wx% x %laser_Wy% m rectangular
+/COM,   scan speed      = %scan_speed% m/s
+/COM,   dwell / station = %dt_scan% s
+/COM,   time per line   = %t_line% s
+/COM,   inter-line dwell= %dwell_time% s
+/COM,   last line done  = %t_scan% s
+/COM,   total sim time  = %t_end% s
+/COM, POROUS MEDIUM
+/COM,   porosity eps    = %porosity%
+/COM,   pore diameter   = %pore_d% m
+/COM,   permeability K  = %K_perm% m2
+/COM,   capillary Pc0   = %Pc0% Pa
+/COM,   D0              = %D0% m2/s
+/COM,   D(S) exponent m = %sm_exp%
+/COM,   ink D_ink0      = %D_ink0% m2/s
+/COM,   ink exponent    = %m_ink%
+/COM,   Gen-1 const D   = %D_lin% m2/s (comparison only)
+/COM, TIMESCALE CHECK - the reason this deck exists
+/COM,   capillary fill time of strip half-width = %t_fill% s
+/COM,   time to write one line                  = %t_line% s
+/COM,   comparable => sintering and wicking are CONCURRENT
+/COM, MESH
+/COM,   level           = %mesh_lvl%
+/COM,   strip dx        = %esz_sx% m  (%ndiv_sx% divisions)
+/COM,   ink near dx     = %esz_nr% m  (%ndiv_nr% divisions over %W_near% m)
+/COM,   ink far  dx     = %esz_fr% m  (%ndiv_ik% divisions over %W_far% m)
+/COM,   dy              = %esz_y% m  (%ndiv_y% divisions)
+/COM,   expected elems  = %n_elem%
+/COM, GEOMETRY
+/COM,   ink patch       = %W_dom% x %L_scan% m
+/COM,   line block x    = %x_blk0% to %x_blk1% m
+/COM, ================================================================
+
+! ================================================================================
+! 8. LINE / STATION BOOKKEEPING
+! ================================================================================
+*DIM, xlo_arr, ARRAY, n_lines
+*DIM, xhi_arr, ARRAY, n_lines
+*DIM, xc_arr,  ARRAY, n_lines
+*DO, iL, 1, n_lines
+    xlo_arr(iL) = x_blk0 + (iL-1)*W_line
+    xhi_arr(iL) = x_blk0 + iL*W_line
+    xc_arr(iL)  = x_blk0 + (iL-0.5)*W_line
+*ENDDO
+
+! ---- laser schedule table, written as a real CSV via *CFOPEN / *VWRITE -------
+n_sched = n_lines*n_scan
+*DIM, sc_ln,  ARRAY, n_sched
+*DIM, sc_st,  ARRAY, n_sched
+*DIM, sc_tb,  ARRAY, n_sched
+*DIM, sc_te,  ARRAY, n_sched
+*DIM, sc_yc,  ARRAY, n_sched
+*DIM, sc_ylo, ARRAY, n_sched
+*DIM, sc_yhi, ARRAY, n_sched
+
+t_probe = 0.0
+irow = 0
+*DO, iL, 1, n_lines
+    *DO, kk, 1, n_scan
+        irow = irow + 1
+        sc_ln(irow)  = iL
+        sc_st(irow)  = kk
+        sc_tb(irow)  = t_probe
+        t_probe      = t_probe + dt_scan
+        sc_te(irow)  = t_probe
+        yc_p         = y_start + (kk-1)*step_dy
+        sc_yc(irow)  = yc_p
+        sc_ylo(irow) = yc_p - half_Wy
+        sc_yhi(irow) = yc_p + half_Wy
+    *ENDDO
+    *IF, iL, LT, n_lines, THEN
+        t_probe = t_probe + dwell_time
+    *ENDIF
+*ENDDO
+
+hL = 'line'
+hK = 'station'
+hB = 't_beg_s'
+hE = 't_end_s'
+hC = 'y_cen_m'
+hO = 'y_lo_m'
+hI = 'y_hi_m'
+*CFOPEN, g3_%run_id%_laser_schedule, csv
+*VWRITE, hL, hK, hB, hE, hC, hO, hI
+(A8,',',A8,',',A8,',',A8,',',A8,',',A8,',',A8)
+*VWRITE, sc_ln(1), sc_st(1), sc_tb(1), sc_te(1), sc_yc(1), sc_ylo(1), sc_yhi(1)
+(F6.0,',',F6.0,',',F12.4,',',F12.4,',',E14.6,',',E14.6,',',E14.6)
+*CFCLOS
+/COM, *** g3_%run_id%_laser_schedule.csv : %n_sched% rows ***
+
+! ================================================================================
+! 9. ELEMENT TYPE AND MATERIALS
+! ================================================================================
+/PREP7
+ET, 1, PLANE55                  ! 2D thermal quad, 1 DOF (TEMP == S)
+
+MPTS = 50
+
+! The tables span S = S_tlo .. S_thi, DELIBERATELY WIDER than the physical
+! 0..1 range. During Newton iteration S overshoots slightly outside [0,1]
+! (the smoke run hit 1.00000122), and MAPDL then prints
+!   "Material property KXX ... evaluated at a temperature of 1.00000122,
+!    which is above the supplied temperature range.
+!    Temperature range checking terminates."
+! The second sentence is the dangerous part: once range checking terminates,
+! a LATER, LARGER excursion is never reported. Widening the table removes the
+! warning and, more importantly, keeps range checking live so a genuinely bad
+! excursion would still be flagged. D is held flat outside [0,1], which is the
+! physically correct extrapolation.
+S_tlo = -0.05
+S_thi =  1.05
+
+! --------------------------------------------------------------------------
+! mat 1 = WET INK FILM (not yet sintered).
+! Mobility falls with saturation so the film cannot be drained through
+! unphysical states:  D_ink(S) = D_ink0 * S^m_ink, floored at D_floor.
+! NOTE: max(a,b) is written as 0.5*(a+b+ABS(a-b)) and min(a,b) as
+! 0.5*(a+b-ABS(a-b)), because MAX()/MIN() are NOT APDL scalar functions
+! (Gen-2 used MAX() and would have errored here).
+! --------------------------------------------------------------------------
+MP, DENS, 1, 1.0
+MP, C,    1, 1.0
+*DO, ii, 1, MPTS
+    s_pt = S_tlo + (S_thi - S_tlo)*(ii-1)/(MPTS-1.0)
+    s_cl = 0.5*(s_pt + ABS(s_pt))               ! clamp to >= 0
+    s_cl = 0.5*((s_cl + 1.0) - ABS(s_cl - 1.0)) ! clamp to <= 1
+    s_gd = s_cl + 1.0e-12                       ! avoid 0.0**m
+    d_pt = D_ink0*(s_gd**m_ink)
+    d_pt = 0.5*((d_pt + D_floor) + ABS(d_pt - D_floor))
+    MPTEMP, ii, s_pt
+    MPDATA, KXX, 1, ii, d_pt
+    MPDATA, KYY, 1, ii, d_pt
+*ENDDO
+
+! --------------------------------------------------------------------------
+! mat 2 = SINTERED POROUS SILVER NETWORK.
+! Brooks-Corey WITH A TRUE RESIDUAL:
+!   Se   = max((S - S_res)/(1 - S_res), 0)
+!   D(S) = max(D0 * Se^sm_exp, D_floor)
+! D collapses to the floor at S <= S_res, so liquid below the irreducible
+! saturation is immobile. THIS is what makes the imbibition front sharp and
+! self-sharpening, and it is the main physics correction over Gen-2.
+! --------------------------------------------------------------------------
+MP, DENS, 2, 1.0
+MP, C,    2, 1.0
+MPTEMP                                          ! clear the temperature table
+*DO, ii, 1, MPTS
+    s_pt = S_tlo + (S_thi - S_tlo)*(ii-1)/(MPTS-1.0)
+    s_cl = 0.5*(s_pt + ABS(s_pt))               ! clamp to >= 0
+    s_cl = 0.5*((s_cl + 1.0) - ABS(s_cl - 1.0)) ! clamp to <= 1
+    se_rw = (s_cl - S_res)/(1.0 - S_res)
+    se_pt = 0.5*(se_rw + ABS(se_rw)) + 1.0e-12  ! clamp to >= 0, avoid 0.0**m
+    d_pt = D0*(se_pt**sm_exp)
+    d_pt = 0.5*((d_pt + D_floor) + ABS(d_pt - D_floor))
+    MPTEMP, ii, s_pt
+    MPDATA, KXX, 2, ii, d_pt
+    MPDATA, KYY, 2, ii, d_pt
+*ENDDO
+
+! ================================================================================
+! 10. GEOMETRY - one row of rectangles:
+!        far ink | near ink | L1..Ln | near ink | far ink
+! ================================================================================
+RECTNG, 0.0,    x_far0, 0.0, L_scan                 ! far  left ink  (coarse)
+RECTNG, x_far0, x_blk0, 0.0, L_scan                 ! near left ink  (fine)
+*DO, iL, 1, n_lines
+    xa = xlo_arr(iL)
+    xb = xhi_arr(iL)
+    RECTNG, xa, xb, 0.0, L_scan                     ! strip iL
+*ENDDO
+RECTNG, x_blk1, x_far1, 0.0, L_scan                 ! near right ink (fine)
+RECTNG, x_far1, W_dom,  0.0, L_scan                 ! far  right ink (coarse)
+! NUMMRG before AGLUE so the merge does not depend on AGLUE succeeding. The
+! closest DISTINCT keypoints are W_line = 2.3 mm apart, so 1e-9 cannot
+! over-merge. If the strip/ink edges are not merged the strips become
+! hydraulically isolated islands and no lateral wicking is possible at all -
+! silently, with the correct element count. Checked explicitly below.
+NUMMRG, KP, 1.0e-9
+AGLUE, ALL
+ALLSEL, ALL
+
+! ================================================================================
+! 11. MAPPED MESH WITH ANISOTROPIC CONTROL
+! Lines are selected by CENTROID location, so the mesh controls do not depend on
+! the line numbering AGLUE happens to leave behind.
+!   vertical lines   -> centroid at y = L_scan/2
+!   horizontal lines -> centroid at y = 0 or y = L_scan
+! Adjacent strip edges are generated from bit-identical expressions
+! (xhi_arr(iL) and xlo_arr(iL+1) are both x_blk0 + iL*W_line), so AGLUE merges
+! rather than splitting them.
+! ================================================================================
+LSEL, S, LOC, Y, y_mid-tol, y_mid+tol
+LESIZE, ALL, , , ndiv_y, 1
+ALLSEL, ALL
+
+LSEL, S, LOC, Y, -tol, tol
+LSEL, A, LOC, Y, L_scan-tol, L_scan+tol
+CM, HLINES, LINE
+ALLSEL, ALL
+
+CMSEL, S, HLINES
+LSEL, R, LOC, X, 0.0, x_far0
+LESIZE, ALL, , , ndiv_ik, 1
+ALLSEL, ALL
+
+CMSEL, S, HLINES
+LSEL, R, LOC, X, x_far0, x_blk0
+LESIZE, ALL, , , ndiv_nr, 1
+ALLSEL, ALL
+
+*DO, iL, 1, n_lines
+    xa = xlo_arr(iL)
+    xb = xhi_arr(iL)
+    CMSEL, S, HLINES
+    LSEL, R, LOC, X, xa, xb
+    LESIZE, ALL, , , ndiv_sx, 1
+    ALLSEL, ALL
+*ENDDO
+
+CMSEL, S, HLINES
+LSEL, R, LOC, X, x_blk1, x_far1
+LESIZE, ALL, , , ndiv_nr, 1
+ALLSEL, ALL
+
+CMSEL, S, HLINES
+LSEL, R, LOC, X, x_far1, W_dom
+LESIZE, ALL, , , ndiv_ik, 1
+ALLSEL, ALL
+
+! ---- mesh EVERYTHING as wet ink (mat 1). The laser converts it later. --------
+MSHKEY, 1
+MSHAPE, 0, 2D
+TYPE, 1
+MAT, 1
+AMESH, ALL
+ALLSEL, ALL
+
+*GET, nel_tot, ELEM, 0, COUNT
+*GET, nnd_tot, NODE, 0, COUNT
+nel_err = nel_tot - n_elem
+nnd_exp = (2*ndiv_ik + 2*ndiv_nr + n_lines*ndiv_sx + 1)*(ndiv_y + 1)
+nnd_err = nnd_tot - nnd_exp
+/COM, *** MESH: %nel_tot% elements, %nnd_tot% nodes ***
+/COM, *** ELEMENT COUNT DELTA = %nel_err%  (must be 0) ***
+/COM, *** NODE    COUNT DELTA = %nnd_err%  (must be 0) ***
+*IF, nel_err, NE, 0, THEN
+    /COM, *** WARNING: mapped meshing did not give the expected count. ***
+    /COM, *** Check for free-meshed areas before trusting results.     ***
+*ENDIF
+! THE DECISIVE TEST. The element count is completely insensitive to whether the
+! coincident strip/ink and strip/strip edges were merged: an unmerged mesh has
+! the SAME element count but duplicate nodes on every interface. The strips
+! would then be isolated islands - once the laser dries one it could never
+! refill, penL/penR would stay at 0 for the whole run, and nothing would warn
+! you. A conformal mapped mesh has an exactly predictable node count.
+*IF, nnd_err, NE, 0, THEN
+    /COM, *** FATAL: interfaces are NOT conformal (%nnd_err% duplicate nodes). ***
+    /COM, *** The strips are hydraulically isolated. NO lateral wicking is    ***
+    /COM, *** possible. Do NOT trust this solve. Fix the merge first.         ***
+*ENDIF
+! Compress numbering so node numbers are contiguous. Required if you ever
+! switch the post deck to the *VGET fast path (see its performance note).
+NUMCMP, NODE
+NUMCMP, ELEM
+ALLSEL, ALL
+
+! ================================================================================
+! 12. INITIAL CONDITION
+! Everything is WET INK at full saturation. There is no dry material anywhere
+! until the laser makes some. This is the key difference from Gen-1/Gen-2,
+! which pre-seeded dry strips and so pre-supposed the answer.
+! ================================================================================
+IC, ALL, TEMP, S_ink0
+FINISH
+
+! ================================================================================
+! 13. TRANSIENT SOLUTION - ONE SESSION, MANY LOAD STEPS, NO RESTART
+! ================================================================================
+/SOLU
+ANTYPE, TRANS
+TRNOPT, FULL
+TIMINT, ON
+! Backward Euler (THETA = 1.0). MAPDL asks for this explicitly in the smoke-run
+! output: "When using the DDELE command with a first order system in a transient
+! (especially following a ramp change), the backward Euler method (TINTP,,,,1.0)
+! usually gives more stable and accurate results." This deck issues DDELE at
+! EVERY load step - it is the core mechanism - so the advice applies squarely.
+! THETA = 1.0 is unconditionally stable and cannot produce the spurious
+! over/undershoot that a Crank-Nicolson-type default gives at a stepped front.
+TINTP,,,,1.0
+LUMPM, ON                  ! lumped capacitance: suppresses front oscillation
+NROPT, FULL
+LNSRCH, ON
+PRED, OFF                  ! the predictor hurts on a sharp moving front
+NEQIT, 50
+
+! Convergence. HEAT MINREF must sit at the physical flow scale (D0*dS ~ 3e-8),
+! otherwise the reference norm collapses during the observation phase and the
+! solver bisects to dt_min forever. TEMP uses NORM = 0 (infinity norm) so the
+! criterion is a true "max nodal saturation change", which is what matters for
+! a variable whose whole range is 0..1.
+! HEAT is a force-class label so TOLER defaults to 0.005; 1.0e-3 here is still
+! 5x tighter than default. With MINREF pinned at 1e-7 the absolute criterion is
+! 1e-10 against a residual scale of rho*c*A/dt ~ 3e-8, i.e. ~3e-3 relative.
+! Tighten to 1.0e-4 only if the front looks smeared.
+CNVTOL, HEAT, , 1.0e-3, 2, 1.0e-7
+CNVTOL, TEMP, , 1.0e-3, 0, 1.0e-3
+
+AUTOTS, ON
+DELTIM, dt_init, dt_min, dt_max
+KBC, 1                     ! stepped: the laser switches on and off abruptly
+
+! dt_max = 0.25 s sits at ~1.2x the element diffusion time
+! esz_sx^2/D0 = (5.75e-5)^2/1.63e-8 = 0.20 s, which is the right scale.
+! DELTIM Carry is deliberately left OFF so each Dirichlet discontinuity
+! restarts from dt_init instead of inheriting a step that is too large.
+OUTRES, ALL, NONE
+OUTRES, NSOL, LAST         ! exactly one saturation field per load step
+OUTRES, NLOAD, LAST        ! so PLNSOL shows the imposed dry footprint
+
+t_now = 0.0
+
+! --------------------------------------------------------------------------
+! SCANNING PHASE
+! --------------------------------------------------------------------------
+*DO, iL, 1, n_lines
+
+    xa = xlo_arr(iL)
+    xb = xhi_arr(iL)
+    /COM, *** LINE %iL% : scanning x = %xa% to %xb% m ***
+
+    *DO, kk, 1, n_scan
+
+        yc  = y_start + (kk-1)*step_dy
+        ylo = yc - half_Wy
+        yhi = yc + half_Wy
+
+        ! ---- release last station's loads ----
+        ALLSEL, ALL
+        DDELE, ALL, TEMP
+        BFEDELE, ALL, HGEN
+
+        ! ---- SINTER: the newly irradiated sliver, wet ink -> porous network.
+        ! ESEL,R,MAT,,1 restricts to material that has not been sintered yet,
+        ! which matters because consecutive footprints overlap by
+        ! laser_Wy - step_dy = 0.3 mm.
+        ESEL, S, CENT, X, xa, xb
+        ESEL, R, CENT, Y, ylo, yhi
+        ESEL, R, MAT, , 1
+        *GET, n_new, ELEM, 0, COUNT
+        *IF, n_new, GT, 0, THEN
+            MPCHG, 2, ALL
+        *ENDIF
+
+        *IF, dry_mode, EQ, 2, THEN
+            ! ---- EVAPORATION SINK on the fresh sliver only. No overlap, so no
+            ! ---- double counting, and no Dirichlet artefact at shared nodes.
+            *IF, n_new, GT, 0, THEN
+                BFE, ALL, HGEN, 1, q_evap
+            *ENDIF
+        *ELSE
+            ! ---- DIRICHLET on the WHOLE current footprint, not just the fresh
+            ! ---- sliver: the beam is still irradiating the 0.3 mm overlap, so
+            ! ---- that band must stay dry too. (Reselect without the MAT filter.)
+            ESEL, S, CENT, X, xa, xb
+            ESEL, R, CENT, Y, ylo, yhi
+            NSLE, S, ALL
+            ! Spare THIS strip's two lateral faces. Those nodes are shared with
+            ! the neighbouring wet ink (or the still-unsintered next strip),
+            ! which is a liquid reservoir in contact with the fresh network;
+            ! forcing them dry would suppress the lateral feed that drives the
+            ! whole problem. They stay free DOFs, not imposed values.
+            NSEL, U, LOC, X, xa-tol, xa+tol
+            NSEL, U, LOC, X, xb-tol, xb+tol
+            D, ALL, TEMP, S_dry
+        *ENDIF
+
+        ALLSEL, ALL
+        t_now = t_now + dt_scan
+        TIME, t_now
+        SOLVE
+
+    *ENDDO
+
+    ! ---- beam off; inter-line dwell: everything wicks freely ----
+    *IF, iL, LT, n_lines, THEN
+        ALLSEL, ALL
+        DDELE, ALL, TEMP
+        BFEDELE, ALL, HGEN
+        t_now = t_now + dwell_time
+        TIME, t_now
+        /COM, *** LINE %iL% written; dwell to t = %t_now% s ***
+        SOLVE
+    *ENDIF
+
+*ENDDO
+
+! --------------------------------------------------------------------------
+! OBSERVATION PHASE - beam off, pure capillary redistribution
+! --------------------------------------------------------------------------
+ALLSEL, ALL
+DDELE, ALL, TEMP
+BFEDELE, ALL, HGEN
+/COM, *** all lines written at t = %t_now% s; observing %t_obs% s ***
+*DO, io, 1, n_obs
+    t_now = t_now + dt_obs
+    TIME, t_now
+    SOLVE
+*ENDDO
+
+FINISH
+
+/COM, *** SOLVE COMPLETE. t_now = %t_now% s (expected %t_end% s) ***
+
+! ================================================================================
+! 14. SAVE EVERYTHING SO POST-PROCESSING NEVER FORCES A RE-SOLVE
+! ================================================================================
+SAVE
+PARSAV, ALL, wickG3_%run_id%_params, txt
+
+/COM, ================================================================
+/COM, GEN-3 SOLVE DECK FINISHED
+/COM,   database : wickG3_%run_id%.db
+/COM,   results  : wickG3_%run_id%.rth
+/COM,   params   : wickG3_%run_id%_params.txt
+/COM, NEXT: run wicking_g3_post.inp with run_id = %run_id%
+/COM, ================================================================
+FINISH
+
+! /EXIT,NOSAVE is REQUIRED, not cosmetic. At batch EOF MAPDL terminates with an
+! implicit /EXIT whose default Slab = MODEL, which re-writes the .db with model
+! data ONLY - downgrading the full SAVE above and potentially dropping the
+! parameter space (xlo_arr, n_lines, t_line, L_scan, ...) that the post deck
+! depends on. NOSAVE leaves the deliberate SAVE intact.
+/EXIT,NOSAV
